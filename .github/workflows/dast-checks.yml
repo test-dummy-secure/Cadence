@@ -1,0 +1,276 @@
+name: DAST Security Scan (OWASP ZAP)
+
+# Two modes:
+#   live       - scans the real, public Cadence at target_url (default for manual runs).
+#                Careful by default: no UI-clicking spider, and the API scan is passive
+#                unless "active" is ticked. Sign in with a LIMITED account (see secrets).
+#   ephemeral  - starts a throwaway copy of the app on the runner and scans that, with
+#                the ajax spider and the full API scan. Used for pull requests.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions):
+#   CADENCE_SCAN_EMAIL / CADENCE_SCAN_PASSWORD  sign-in for live scans. Use a dedicated
+#                                               low-privilege account, not a real admin.
+#   SECURITY_PLATFORM_TOKEN                     optional, uploads reports to NXG Portal.
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "What to scan"
+        type: choice
+        options: [ live, ephemeral ]
+        default: live
+      target_url:
+        description: "Live URL (used when target = live)"
+        type: string
+        default: "http://203.145.168.114:3000"
+      active:
+        description: "Live only: also run the ACTIVE API scan (sends attack payloads to the real server)"
+        type: boolean
+        default: false
+      run_baseline:
+        description: "Also run the web-page baseline scan (off = API scan only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  dast:
+    name: DAST (Dynamic Web App Check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Throwaway credentials, only ever used by the ephemeral copy on this runner.
+      TEST_ADMIN_EMAIL:    zap-admin@test.local
+      TEST_ADMIN_PASSWORD: ZapScanAdmin2026Secure
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Decide what to scan
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_TARGET: ${{ inputs.target }}
+          IN_URL: ${{ inputs.target_url }}
+          IN_ACTIVE: ${{ inputs.active }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$IN_TARGET" = "live" ]; then
+            MODE=live
+            APP_URL="${IN_URL%/}"
+            case "$APP_URL" in http://*|https://*) ;; *) echo "::error::target_url must start with http:// or https://"; exit 1;; esac
+          else
+            MODE=ephemeral
+            APP_URL="http://127.0.0.1:3000"
+          fi
+          echo "MODE=$MODE"         >> "$GITHUB_ENV"
+          echo "APP_URL=$APP_URL"   >> "$GITHUB_ENV"
+          echo "ACTIVE_SCAN=$IN_ACTIVE" >> "$GITHUB_ENV"
+          echo "Scan mode: $MODE  ->  $APP_URL"
+
+      # ---------------------------------------------------------------- ephemeral copy
+      - name: Set up Node.js
+        if: env.MODE == 'ephemeral'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        if: env.MODE == 'ephemeral'
+        run: npm ci --omit=dev
+
+      # No .env is written: real environment variables win, and no integration keys
+      # are set, so the copy never calls ClickUp/Zoho/Microsoft/etc.
+      - name: Start Cadence (throwaway copy)
+        if: env.MODE == 'ephemeral'
+        env:
+          PORT: "3000"
+          HOST: 127.0.0.1
+          ADMIN_EMAIL: ${{ env.TEST_ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ env.TEST_ADMIN_PASSWORD }}
+          AUTO_SYNC_MINUTES: "0"
+          BACKUP_DIR: ${{ runner.temp }}/cadence-backups
+        run: |
+          nohup node server.js > server.log 2>&1 &
+          echo $! > server.pid
+          echo "Started Cadence (pid $(cat server.pid))"
+
+      # ---------------------------------------------------------------- reachability
+      - name: Wait for the target to answer /healthz
+        run: |
+          for i in $(seq 1 40); do
+            if curl -sf --max-time 10 "$APP_URL/healthz" >/dev/null; then
+              echo "Target is up:"; curl -s "$APP_URL/healthz"; echo
+              exit 0
+            fi
+            if [ "$MODE" = "ephemeral" ] && ! kill -0 "$(cat server.pid)" 2>/dev/null; then
+              echo "::error::Cadence exited during start-up"; cat server.log; exit 1
+            fi
+            sleep 3
+          done
+          echo "::error::$APP_URL did not answer /healthz. For a live scan, check the server is running and that its firewall/router allows GitHub's runners (public internet) on that port."
+          [ -f server.log ] && cat server.log
+          exit 1
+
+      # Zap runs as a different UID inside its container, so the workspace must be
+      # writable for it to save reports. Safe: the runner is destroyed afterwards.
+      - name: Make workspace writable for ZAP
+        run: chmod -R 777 "$GITHUB_WORKSPACE"
+
+      # ---------------------------------------------------------------- sign in
+      # Cadence signs in with POST /api/auth/login and answers with a
+      # "cadence_session" cookie. Log in once, hand that cookie to ZAP via a Replacer
+      # rule so it can reach protected routes. One attempt only: five wrong passwords
+      # lock the address out for 15 minutes. If no credentials are set or the login
+      # fails, the scan continues unauthenticated with a warning.
+      - name: Log in and build ZAP auth config
+        env:
+          LIVE_EMAIL: ${{ secrets.CADENCE_SCAN_EMAIL }}
+          LIVE_PASSWORD: ${{ secrets.CADENCE_SCAN_PASSWORD }}
+        run: |
+          if [ "$MODE" = "live" ]; then EMAIL="$LIVE_EMAIL"; PASS="$LIVE_PASSWORD"
+          else EMAIL="$TEST_ADMIN_EMAIL"; PASS="$TEST_ADMIN_PASSWORD"; fi
+
+          if [ -z "$EMAIL" ] || [ -z "$PASS" ]; then
+            echo "::warning::No sign-in credentials (set the CADENCE_SCAN_EMAIL / CADENCE_SCAN_PASSWORD secrets) - scanning WITHOUT being logged in"
+            echo "AUTHED=0" >> "$GITHUB_ENV"; exit 0
+          fi
+
+          BODY=$(python3 -c 'import json,sys; print(json.dumps({"email":sys.argv[1],"password":sys.argv[2]}))' "$EMAIL" "$PASS")
+          CODE=$(curl -s -o login.out -w '%{http_code}' --max-time 20 -c cookies.txt \
+                   -X POST "$APP_URL/api/auth/login" -H 'Content-Type: application/json' -d "$BODY")
+          SESSION=$(awk '$6=="cadence_session"{print $7}' cookies.txt 2>/dev/null)
+
+          if [ "$CODE" != "200" ] || [ -z "$SESSION" ]; then
+            echo "::warning::Login returned HTTP $CODE - scanning WITHOUT being logged in (check the scan account's email/password)"
+            rm -f login.out cookies.txt
+            echo "AUTHED=0" >> "$GITHUB_ENV"; exit 0
+          fi
+          rm -f login.out
+          echo "::add-mask::$SESSION"
+
+          printf '%s\n' \
+            "replacer.full_list(0).description=SessionCookie" \
+            "replacer.full_list(0).enabled=true" \
+            "replacer.full_list(0).matchtype=REQ_HEADER" \
+            "replacer.full_list(0).matchstr=Cookie" \
+            "replacer.full_list(0).regex=false" \
+            "replacer.full_list(0).replacement=cadence_session=$SESSION" \
+            > zap-auth.conf
+          chmod 666 zap-auth.conf
+
+          ME=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Cookie: cadence_session=$SESSION" "$APP_URL/api/auth/me")
+          if [ "$ME" = "200" ]; then
+            echo "Authenticated session confirmed"; echo "AUTHED=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Session cookie was not accepted (HTTP $ME) - scanning WITHOUT being logged in"
+            rm -f zap-auth.conf; echo "AUTHED=0" >> "$GITHUB_ENV"
+          fi
+
+      # ---------------------------------------------------------------- baseline scan
+      # Exit codes: 0 clean, 1 failures, 2 warnings, 3 ZAP itself broke. Findings are
+      # reported, not treated as a broken pipeline; only 3 fails the job.
+      # The ajax spider (-j) drives the UI in a browser and CLICKS buttons, so it only
+      # runs against the throwaway copy, never against the live site.
+      - name: Run OWASP ZAP Baseline Scan
+        if: env.MODE == 'ephemeral' || inputs.run_baseline
+        run: |
+          set +e
+          ARGS=(-t "$APP_URL" -m 3 -r zap-baseline.html -x zap-report.xml)
+          [ "$MODE" = "ephemeral" ] && ARGS+=(-j)
+          [ "$AUTHED" = "1" ] && ARGS+=(-z "-configfile /zap/wrk/zap-auth.conf")
+          docker run --rm -v "$GITHUB_WORKSPACE:/zap/wrk/:rw" --network=host -t \
+            ghcr.io/zaproxy/zaproxy:stable zap-baseline.py "${ARGS[@]}"
+          rc=$?
+          echo "zap-baseline exit code: $rc"
+          [ "$rc" -le 2 ] || { echo "::error::ZAP baseline scan failed to run"; exit 1; }
+
+      # ---------------------------------------------------------------- API scan
+      # Cadence ships no OpenAPI spec, so build one from server.js: every
+      # parameter-free GET route. GET only, so even an active scan cannot create or
+      # delete records through documented routes.
+      - name: Build OpenAPI spec from server.js routes
+        run: |
+          node -e '
+            const fs = require("fs");
+            const src = fs.readFileSync("server.js", "utf8");
+            const paths = {};
+            for (const m of src.matchAll(/^app\.get\(\s*"(\/[^":*]*)"/gm)) {
+              paths[m[1]] = { get: { summary: m[1], responses: { "200": { description: "OK" } } } };
+            }
+            const spec = { openapi: "3.0.0", info: { title: "Cadence (generated)", version: "1.0.0" },
+                           servers: [{ url: process.env.APP_URL }], paths };
+            fs.writeFileSync("openapi.json", JSON.stringify(spec, null, 2));
+            console.log("Routes in spec:", Object.keys(paths).length);
+            Object.keys(paths).forEach(p => console.log("  GET", p));
+          '
+          chmod 666 openapi.json
+
+      # -S = safe mode (passive only, no attack payloads). Used on the live site unless
+      # the "active" box was ticked; the throwaway copy always gets the full scan.
+      - name: Run OWASP ZAP API Scan (generated OpenAPI)
+        run: |
+          set +e
+          ARGS=(-t /zap/wrk/openapi.json -f openapi -r api-scan-report.html -x api-scan-report.xml)
+          if [ "$MODE" = "live" ] && [ "$ACTIVE_SCAN" != "true" ]; then
+            ARGS+=(-S); echo "Live site: running in SAFE (passive) mode"
+          fi
+          [ "$AUTHED" = "1" ] && ARGS+=(-z "-configfile /zap/wrk/zap-auth.conf")
+          docker run --rm -v "$GITHUB_WORKSPACE:/zap/wrk/:rw" --network=host -t \
+            ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py "${ARGS[@]}"
+          rc=$?
+          echo "zap-api-scan exit code: $rc"
+          [ "$rc" -le 2 ] || { echo "::error::ZAP API scan failed to run"; exit 1; }
+
+      # ---------------------------------------------------------------- reports
+      # zap-auth.conf (a live session) is deliberately not in this list.
+      - name: Keep the reports (downloadable for 90 days)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-reports-${{ github.run_id }}
+          path: |
+            zap-baseline.html
+            zap-report.xml
+            api-scan-report.html
+            api-scan-report.xml
+            openapi.json
+            server.log
+          if-no-files-found: warn
+
+      - name: Upload scans to Security Platform
+        if: always()
+        shell: bash
+        env:
+          SECURITY_PLATFORM_TOKEN: ${{ secrets.SECURITY_PLATFORM_TOKEN }}
+        run: |
+          if [ -z "$SECURITY_PLATFORM_TOKEN" ]; then
+            echo "SECURITY_PLATFORM_TOKEN is not set - skipping upload"; exit 0
+          fi
+          # Live and throwaway results go to different engagements so they don't mix.
+          ENGAGEMENT="DAST"; [ "$MODE" = "live" ] && ENGAGEMENT="DAST-live"
+          for report in zap-report.xml api-scan-report.xml; do
+            if [ -s "$report" ]; then
+              echo "Uploading $report to NXG Portal..."
+              curl -sS --fail-with-body -X POST "https://nxg.app.nxgsecure.com/api/v2/import-scan/" \
+                -H "Authorization: Token $SECURITY_PLATFORM_TOKEN" \
+                -F auto_create_context=true \
+                -F product_type_name="${{ github.repository_owner }}" \
+                -F product_name="${{ github.event.repository.name }}" \
+                -F engagement_name="$ENGAGEMENT" \
+                -F scan_type="ZAP Scan" \
+                -F file=@"$report" \
+                || echo "::warning::Upload of $report failed"
+            else
+              echo "No $report found - skipping that upload"
+            fi
+          done
+
+      - name: Stop the throwaway app and remove session files
+        if: always()
+        run: |
+          [ -f server.pid ] && kill "$(cat server.pid)" 2>/dev/null || true
+          rm -f zap-auth.conf cookies.txt login.out

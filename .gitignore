@@ -3,3 +3,7 @@ data/
 node_modules/
 *.tar
 *.tar.gz
+zap-auth.conf
+cookies.txt
+server.log
+server.pid
