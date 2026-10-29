@@ -1,0 +1,51 @@
+# Caddy configuration for the Cadence portal. install.sh fills in __DOMAIN__ and __STAFF_IPS__.
+#
+# Caddy gets and renews the HTTPS certificate by itself. For that, port 80 must be reachable from the
+# internet (the certificate check uses it); Caddy answers on port 80 only with that check and a redirect
+# to https - the portal is never served over plain http.
+#
+# Who can reach what:
+#   - the portal, its API and the webhooks: only the networks in STAFF_IPS (no MFA exists, so keep it narrow)
+#   - customers' completion-report links (/accept/..., /public/acceptance/...): anyone with the link
+#   - /healthz (says only "ok" and how long the server has been up): anyone, so an uptime monitor can use it
+__DOMAIN__ {
+	encode gzip zstd
+
+	header {
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/cadence-access.log {
+			roll_size 50mb
+			roll_keep 10
+		}
+		format json
+	}
+
+	# Open to anyone
+	@open path /healthz /accept/* /public/acceptance/*
+	handle @open {
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	# Everything else: staff networks only
+	@staff remote_ip __STAFF_IPS__
+	handle @staff {
+		reverse_proxy 127.0.0.1:3000 {
+			health_uri /healthz
+			health_interval 30s
+		}
+	}
+
+	# Anyone else gets a plain refusal
+	handle {
+		respond "Not available from this network." 403
+	}
+}
+
+# --- If a sender outside your network must call a webhook (Fireflies/Fathom push, a Compliance push) -----
+# add its path to the open list above, for example:
+#     @open path /healthz /accept/* /public/acceptance/* /api/webhook/compliance
+# The webhook secret in .env still has to match, and with NODE_ENV=production a webhook whose secret is
+# not set is refused. Leave this closed unless you need it: Cadence normally pulls (polls) instead.

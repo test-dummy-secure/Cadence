@@ -1,0 +1,12 @@
+# Keeps the portal's activity log from growing forever. Installed as /etc/logrotate.d/cadence.
+# data/audit.jsonl is deliberately NOT listed: it is a tamper-evident chain and must never be rotated or trimmed.
+/srv/cadence/data/cadence.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su cadence cadence
+}

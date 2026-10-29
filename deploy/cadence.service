@@ -1,0 +1,31 @@
+[Unit]
+Description=Cadence portal (NxgSecure)
+Documentation=file:///srv/cadence/app/DEPLOY_AWS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cadence
+Group=cadence
+WorkingDirectory=/srv/cadence/app
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+SyslogIdentifier=cadence
+
+# Hardening. The service can write only under /srv/cadence (its data/ folder and .env) and the backup folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/cadence -/var/backups/cadence
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly copy of Cadence backups to S3 (21:00 UTC = 02:30 IST)
+
+[Timer]
+OnCalendar=*-*-* 21:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

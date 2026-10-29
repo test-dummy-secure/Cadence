@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy Cadence backups to S3
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=cadence
+Group=cadence
+Environment=HOME=/srv/cadence
+EnvironmentFile=/etc/default/cadence-backup
+ExecStart=/usr/local/bin/cadence-backup-s3
