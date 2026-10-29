@@ -7444,11 +7444,11 @@ bootstrapAuth();
 // binds every network interface, so anyone on the office network could reach
 // the login page. To let colleagues in on purpose, set HOST=0.0.0.0 (and put
 // HTTPS in front of it first).
-const HOST = process.env.HOST || "0.0.0.0:3000";
+const HOST = process.env.HOST || "127.0.0.1";
 
 app.listen(PORT, HOST, () => {
   console.log(`Cadence is running at http://localhost:${PORT}`);
-  if (HOST === "0.0.0.0:3000" || HOST === "localhost" || HOST === "::1") {
+  if (HOST === "127.0.0.1" || HOST === "localhost" || HOST === "::1") {
     console.log(`[network] reachable from this machine only (HOST=${HOST})`);
   } else {
     console.warn(`[network] listening on ${HOST} — reachable from other devices. Make sure this is intended and sits behind HTTPS.`);
